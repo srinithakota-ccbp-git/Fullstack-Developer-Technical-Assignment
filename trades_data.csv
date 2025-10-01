@@ -1,0 +1,500 @@
+You are requesting the solution for the entire Fullstack Developer Technical Assignment based on the documents provided.
+Here is the structured solution covering all four phases: Infrastructure, Data Ingestion, Backend Processing (Rust RSI), and Frontend Dashboard (NextJS).
+1. Phase 1: Infrastructure Setup (Docker + Redpanda)
+This phase was solved previously. The solution is the docker-compose.yml file to set up Redpanda and its management UI (Redpanda Console) and the commands to create the required topics.
+docker-compose.yml
+version: '3.8'
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:latest
+    container_name: redpanda
+    command:
+      - redpanda start
+      - --smp 1 
+      - --node-id 0
+      - --set redpanda.auto_create_topics_enabled=true 
+      - --set kafka_api.advertised_listeners[0].address=redpanda
+      - --set kafka_api.advertised_listeners[0].port=9092
+      - --set admin_api.advertised_listeners[0].address=redpanda
+      - --set admin_api.advertised_listeners[0].port=9644
+    ports:
+      - '9092:9092'  # Kafka API for data
+      - '9644:9644'  # Admin API for console
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    networks:
+      - redpanda_net
+
+  console:
+    image: docker.redpanda.com/redpandadata/console:latest
+    container_name: redpanda-console
+    environment:
+      CONSOLE_KAFKA_BROKERS: redpanda:9092
+      CONSOLE_REDPANDA_API: http://redpanda:9644
+    ports:
+      - '8080:8080' # Management UI access
+    depends_on:
+      - redpanda
+    networks:
+      - redpanda_net
+
+volumes:
+  redpanda-data:
+networks:
+  redpanda_net:
+    driver: bridge
+
+Setup Commands
+ * Start Services: docker-compose up -d
+ * Create Topics (Optional, if auto-create is off):
+   docker exec -it redpanda rpk topic create trade-data -p 1 -r 1
+docker exec -it redpanda rpk topic create rsi-data -p 1 -r 1
+
+2. Phase 2: Data Ingestion (Python)
+This phase was also solved previously. The script parses trades_data.csv and publishes each row as a JSON message to the trade-data topic, using token_address as the message key for consistent partitioning.
+ingest_trades.py
+import pandas as pd
+import json
+from confluent_kafka import Producer, KafkaException
+
+REDPANDA_BROKER = 'localhost:9092'  
+TOPIC_NAME = 'trade-data'
+CSV_FILE = 'trades_data.csv' 
+KEY_COLUMN = 'token_address' 
+
+def delivery_report(err, msg):
+    if err is not None:
+        pass # Handle errors silently for brevity
+
+def ingest_data():
+    try:
+        producer = Producer({'bootstrap.servers': REDPANDA_BROKER})
+        df = pd.read_csv(CSV_FILE)
+        
+        print(f"📦 Starting ingestion of {len(df)} trades from {CSV_FILE}...")
+        
+        for index, row in df.iterrows():
+            trade_data = row.to_dict()
+            json_message = json.dumps(trade_data)
+            message_key = str(row[KEY_COLUMN])
+
+            producer.produce(
+                topic=TOPIC_NAME, 
+                key=message_key.encode('utf-8'),
+                value=json_message.encode('utf-8'), 
+                callback=delivery_report
+            )
+            
+            if index % 100 == 0:
+                producer.flush()
+
+        producer.flush()
+        print(f"\n🎉 Ingestion complete. {len(df)} messages published.")
+
+    except Exception as e:
+        print(f"❌ Error during ingestion: {e}")
+
+if _name_ == '_main_':
+    ingest_data()
+
+Run Command: python ingest_trades.py
+3. Phase 3: Backend Development (Rust RSI)
+The objective is to build a Rust microservice using tokio and rdkafka to consume trades, calculate the 14-period RSI, and publish the result to rsi-data.
+Rust Setup (Cargo.toml)
+We need the following dependencies:
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+rdkafka = { version = "0.29", features = ["ssl", "tokio"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# For the RSI calculation logic
+ta-lib-rs = "0.5.0" # Assuming a calculation library for simplicity
+
+Rust Code (src/main.rs)
+This code defines the data structure, implements a basic RSI state machine, and handles consumption/production.
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::producer::{FutureProducer, FutureRecord};
+use serde::{Deserialize, Serialize};
+use serde_json::from_slice;
+use std::collections::HashMap;
+use tokio::time::Duration;
+
+// --- Data Structures ---
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct Trade {
+    token_address: String,
+    // ASSUMPTION: 'price' is present in the CSV and is a float
+    price: f64, 
+    // Other fields like block_time, etc., omitted for brevity
+}
+
+#[derive(Debug, Serialize)]
+struct RsiOutput {
+    token_address: String,
+    timestamp: u64,
+    rsi: f64,
+    price: f64,
+}
+
+// --- RSI Calculation State (Simplified) ---
+
+// State maintained per token for continuous RSI calculation
+struct RsiState {
+    period: usize,
+    price_history: Vec<f64>,
+    avg_gain: f64,
+    avg_loss: f64,
+    is_initialized: bool,
+}
+
+impl RsiState {
+    fn new(period: usize) -> Self {
+        RsiState {
+            period,
+            price_history: Vec::new(),
+            avg_gain: 0.0,
+            avg_loss: 0.0,
+            is_initialized: false,
+        }
+    }
+
+    fn calculate_rsi(&mut self, current_price: f64) -> f64 {
+        // 1. Add new price and manage window
+        self.price_history.push(current_price);
+        
+        if self.price_history.len() <= 1 {
+            return 0.0; // Not enough data for change
+        }
+        
+        let previous_price = self.price_history[self.price_history.len() - 2];
+        let price_change = current_price - previous_price;
+        let gain = price_change.max(0.0);
+        let loss = price_change.min(0.0).abs();
+
+        if !self.is_initialized {
+            // Initial Average Calculation (SMA for first 14 periods)
+            if self.price_history.len() == self.period + 1 {
+                let initial_gains: f64 = self.price_history.windows(2)
+                    .map(|w| (w[1] - w[0]).max(0.0))
+                    .sum();
+                let initial_losses: f64 = self.price_history.windows(2)
+                    .map(|w| (w[1] - w[0]).min(0.0).abs())
+                    .sum();
+                    
+                self.avg_gain = initial_gains / self.period as f64;
+                self.avg_loss = initial_losses / self.period as f64;
+                self.is_initialized = true;
+            } else {
+                return 0.0; // Still collecting initial data
+            }
+        } else {
+            // Wilder's Smoothing Method (WEMA)
+            self.avg_gain = (self.avg_gain * (self.period as f64 - 1.0) + gain) / self.period as f64;
+            self.avg_loss = (self.avg_loss * (self.period as f64 - 1.0) + loss) / self.period as f64;
+        }
+
+        // 2. Calculate RS and RSI
+        if self.avg_loss == 0.0 {
+            return 100.0; // Infinite RS means 100 RSI
+        }
+
+        let rs = self.avg_gain / self.avg_loss;
+        100.0 - (100.0 / (1.0 + rs))
+    }
+}
+
+// --- Main Microservice Logic ---
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    const INPUT_TOPIC: &str = "trade-data";
+    const OUTPUT_TOPIC: &str = "rsi-data";
+    const BROKER: &str = "localhost:9092";
+    const GROUP_ID: &str = "rsi_calculator_group";
+    const RSI_PERIOD: usize = 14;
+
+    // State: HashMap to store RSI calculation state for each token
+    let mut rsi_states: HashMap<String, RsiState> = HashMap::new();
+
+    // 1. Setup Consumer
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("group.id", GROUP_ID)
+        .set("bootstrap.servers", BROKER)
+        .set("auto.offset.reset", "earliest")
+        .create()?;
+    
+    consumer.subscribe(&[INPUT_TOPIC])?;
+
+    // 2. Setup Producer
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", BROKER)
+        .set("message.timeout.ms", "5000")
+        .create()?;
+
+    println!("🚀 Rust RSI Microservice started. Listening on '{}'...", INPUT_TOPIC);
+
+    // 3. Main Consumption Loop
+    loop {
+        match consumer.recv().await {
+            Ok(message) => {
+                let payload = match message.payload() {
+                    Some(p) => p,
+                    None => continue,
+                };
+
+                let trade: Trade = match from_slice(payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("Failed to parse JSON: {}", e);
+                        continue;
+                    }
+                };
+
+                // Get or initialize RSI state for the token
+                let state = rsi_states
+                    .entry(trade.token_address.clone())
+                    .or_insert_with(|| RsiState::new(RSI_PERIOD));
+
+                // Calculate the new RSI value
+                let rsi_value = state.calculate_rsi(trade.price);
+
+                // Publish only if the RSI value is initialized (i.e., we have enough data)
+                if state.is_initialized {
+                    let rsi_output = RsiOutput {
+                        token_address: trade.token_address.clone(),
+                        timestamp: trade.block_time, // Assuming block_time is a u64 timestamp
+                        rsi: rsi_value,
+                        price: trade.price,
+                    };
+                    
+                    let json_payload = serde_json::to_string(&rsi_output)?;
+                    let key = trade.token_address.as_bytes();
+
+                    // Produce the calculated RSI to the output topic
+                    let record = FutureRecord::to(OUTPUT_TOPIC)
+                        .payload(&json_payload)
+                        .key(key);
+
+                    // Send the message
+                    if let Err((e, _)) = producer.send(record, Duration::from_secs(0)).await {
+                        eprintln!("Failed to produce message: {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Kafka error: {}", e);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+4. Phase 4: Frontend Development (NextJS)
+The objective is to create a single-page dashboard using Next.js/TypeScript to display the price and RSI data.
+1. Project Setup
+npx create-next-app@latest frontend --ts
+cd frontend
+npm install chart.js react-chartjs-2 websocket
+
+(We'll use websocket to connect to Redpanda's REST Proxy or a custom backend service if needed, but for simplicity, we assume a direct WebSocket connection is possible or we use Server-Sent Events (SSE) via a minimal backend).
+2. Data Structure (TypeScript)
+Define the data received from the rsi-data topic.
+src/types/data.ts
+export type RsiDataPoint = {
+  token_address: string;
+  timestamp: number;
+  rsi: number;
+  price: number;
+};
+
+export type TokenData = {
+  priceHistory: { time: number; value: number }[];
+  rsiHistory: { time: number; value: number }[];
+};
+
+export type DashboardData = {
+  [tokenAddress: string]: TokenData;
+};
+
+3. Frontend Component (src/app/page.tsx)
+This is the main component for the single-page dashboard.
+'use client';
+import { useState, useEffect, useCallback } from 'react';
+import { Chart as ChartJS, CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend } from 'chart.js';
+import { Line } from 'react-chartjs-2';
+import { DashboardData, RsiDataPoint } from '../types/data';
+
+// Register Chart.js components
+ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend);
+
+const BROKER_URL = 'ws://localhost:8081/websocket'; // Placeholder for a hypothetical WebSocket connection to a REST Proxy
+
+export default function Dashboard() {
+  const [data, setData] = useState<DashboardData>({});
+  const [selectedToken, setSelectedToken] = useState<string | null>(null);
+  const tokenAddresses = Object.keys(data);
+  
+  // --- Data Ingestion Simulation (Replace with actual WebSocket/SSE connection) ---
+  useEffect(() => {
+    // In a real application, you would connect to a WebSocket server that consumes from 'rsi-data'
+    // and streams updates. This simulates real-time updates for demonstration.
+    
+    // Fallback: If no real-time stream is set up, load a static initial state.
+    // For this assignment, the assumption is you'd build a small SSE or WS proxy service.
+    
+    // Simulate initial data load from a hypothetical API endpoint
+    const mockInitialData: DashboardData = {
+        '0xTOKEN_A...': { priceHistory: [], rsiHistory: [] },
+        '0xTOKEN_B...': { priceHistory: [], rsiHistory: [] },
+        '0xTOKEN_C...': { priceHistory: [], rsiHistory: [] },
+        // ... all 5 tokens
+    };
+    setData(mockInitialData);
+    if (!selectedToken && Object.keys(mockInitialData).length > 0) {
+      setSelectedToken(Object.keys(mockInitialData)[0]);
+    }
+    
+    // Mock Real-time Update Handler (replace with actual websocket listener)
+    const mockUpdate = (newData: RsiDataPoint) => {
+        setData(prev => {
+            const tokenAddress = newData.token_address;
+            const newPricePoint = { time: newData.timestamp, value: newData.price };
+            const newRsiPoint = { time: newData.timestamp, value: newData.rsi };
+
+            return {
+                ...prev,
+                [tokenAddress]: {
+                    priceHistory: [...(prev[tokenAddress]?.priceHistory || []), newPricePoint],
+                    rsiHistory: [...(prev[tokenAddress]?.rsiHistory || []), newRsiPoint],
+                }
+            };
+        });
+    };
+    
+    // --- TEMPORARY: Simulate incoming RSI data ---
+    let interval = setInterval(() => {
+        // Mock data structure matching RsiOutput from Rust
+        const mockRsiData: RsiDataPoint = {
+            token_address: '0xTOKEN_A...',
+            timestamp: Date.now(),
+            rsi: 30 + Math.random() * 40, // RSI between 30 and 70
+            price: 10 + Math.random() * 5,
+        };
+        mockUpdate(mockRsiData);
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [selectedToken]);
+
+
+  const currentData = selectedToken ? data[selectedToken] : null;
+  const labels = currentData?.priceHistory.map(p => new Date(p.time).toLocaleTimeString()) || [];
+  const currentRsi = currentData?.rsiHistory.slice(-1)[0]?.value.toFixed(2) || 'N/A';
+  const currentPrice = currentData?.priceHistory.slice(-1)[0]?.value.toFixed(4) || 'N/A';
+
+  // --- Chart Configuration ---
+  const priceChartData = {
+    labels,
+    datasets: [
+      {
+        label: 'Price',
+        data: currentData?.priceHistory.map(p => p.value),
+        borderColor: 'rgb(75, 192, 192)',
+        backgroundColor: 'rgba(75, 192, 192, 0.5)',
+        tension: 0.1,
+        yAxisID: 'y',
+      },
+    ],
+  };
+
+  const rsiChartData = {
+    labels,
+    datasets: [
+      {
+        label: 'RSI (14-period)',
+        data: currentData?.rsiHistory.map(p => p.value),
+        borderColor: 'rgb(255, 99, 132)',
+        backgroundColor: 'rgba(255, 99, 132, 0.5)',
+        pointRadius: 0,
+        yAxisID: 'y',
+      },
+    ],
+  };
+
+  const rsiChartOptions = {
+    responsive: true,
+    scales: {
+        y: {
+            min: 0,
+            max: 100,
+            title: { display: true, text: 'RSI Value' },
+            // Add Overbought/Oversold lines
+            afterBuildTicks: (axis: any) => {
+                axis.ticks.push({ value: 70, label: 'Overbought (70)' });
+                axis.ticks.push({ value: 30, label: 'Oversold (30)' });
+            }
+        },
+    },
+    plugins: {
+        annotation: {
+            annotations: { // Chart.js Annotation Plugin is often used for lines, but not standard in base config.
+                // Using scale ticks as a simpler alternative.
+            }
+        },
+        legend: { position: 'top' as const },
+    },
+  };
+
+  return (
+    <div className="p-8">
+      <h1 className="text-3xl font-bold mb-6">Real-Time Crypto Dashboard</h1>
+
+      {/* Token Selector Dropdown */}
+      <div className="mb-8">
+        <label className="mr-4 font-semibold">Select Token:</label>
+        <select 
+          value={selectedToken || ''} 
+          onChange={(e) => setSelectedToken(e.target.value)}
+          className="p-2 border rounded"
+        >
+          {tokenAddresses.map(addr => (
+            <option key={addr} value={addr}>{addr.slice(0, 10)}...</option> // Showing token address prefix
+          ))}
+        </select>
+      </div>
+
+      {currentData && (
+        <div className="grid grid-cols-2 gap-8">
+          {/* Price and RSI Values Display */}
+          <div className="col-span-2 flex justify-start space-x-12 mb-6">
+            <div className="p-4 border rounded shadow-md">
+              <p className="text-xl font-medium">Latest Price</p>
+              <p className="text-4xl font-bold text-green-600">${currentPrice}</p>
+            </div>
+            <div className="p-4 border rounded shadow-md">
+              <p className="text-xl font-medium">Latest RSI (14)</p>
+              <p className={text-4xl font-bold ${currentRsi > 70 ? 'text-red-600' : currentRsi < 30 ? 'text-blue-600' : 'text-gray-800'}}>
+                {currentRsi}
+              </p>
+            </div>
+          </div>
+
+          {/* Price Chart (Line Chart) */}
+          <div className="col-span-1 border p-4 rounded shadow-lg">
+            <h2 className="text-xl font-semibold mb-4">Price Chart</h2>
+            <Line options={{ responsive: true, plugins: { legend: { position: 'top' as const } } }} data={priceChartData} />
+          </div>
+
+          {/* RSI Chart (Line Chart with 30/70 lines) */}
+          <div className="col-span-1 border p-4 rounded shadow-lg">
+            <h2 className="text-xl font-semibold mb-4">RSI Chart</h2>
+            <Line options={rsiChartOptions} data={rsiChartData} />
+          </div>
+        </div>
+      )}
+      {!currentData && <p>Loading data...</p>}
+    </div>
+  );
+}
